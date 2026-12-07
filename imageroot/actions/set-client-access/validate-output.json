@@ -9,7 +9,9 @@
             "allowed": false,
             "database_engine": false,
             "groups": [],
-            "cleanup": "done"
+            "cleanup": "done",
+            "transit_engine": false,
+            "transit_key": ""
         }
     ],
     "type": "object",
@@ -18,6 +20,8 @@
         "allowed",
         "database_engine",
         "groups",
+        "transit_engine",
+        "transit_key",
         "cleanup"
     ],
     "properties": {
@@ -35,6 +39,12 @@
             "items": {
                 "type": "string"
             }
+        },
+        "transit_engine": {
+            "type": "boolean"
+        },
+        "transit_key": {
+            "type": "string"
         },
         "cleanup": {
             "type": "string",

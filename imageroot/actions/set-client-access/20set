@@ -8,8 +8,8 @@
 #
 # Administrator action: approve or revoke a client module. The reader and
 # secretsclient roles cannot run it. An approval binds the module ID to
-# its current MODULE_UUID; group membership and the database secrets
-# engine are granted here only, never by the client.
+# its current MODULE_UUID; group membership, the database secrets
+# engine and the transit key are granted here only, never by the client.
 #
 
 import json
@@ -22,7 +22,9 @@ try:
         data["module_id"], data["allowed"],
         database_engine=bool(data.get("database_engine", False)),
         delete_data=bool(data.get("delete_data", False)),
-        groups=data.get("groups", []))
+        groups=data.get("groups", []),
+        transit_engine=bool(data.get("transit_engine", False)),
+        transit_key=data.get("transit_key", ""))
 except clients.ClientError as ex:
     clients.report(ex)
 json.dump(output, fp=sys.stdout)

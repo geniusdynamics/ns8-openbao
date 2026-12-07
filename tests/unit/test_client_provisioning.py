@@ -47,6 +47,7 @@ class FakeOpenBao:
         self.tokens = {ROOT: {"accessor": "root-accessor", "policies": ["root"], "alias": "", "meta": {}}}
         self.wraps = {}
         self.kv = {}
+        self.transit_keys = {}
         self.requests = []
         self.fail_create = False
 
@@ -75,6 +76,13 @@ class FakeOpenBao:
         for pattern, caps in rules:
             if "\0" in pattern:
                 continue
+            if "+" in pattern:
+                # "+": exactly one path segment
+                regex = re.escape(pattern).replace("\\+", "[^/]+")
+                regex = regex[:-2] + ".*" if regex.endswith("\\*") else regex
+                if re.fullmatch(regex, path) and cap in caps:
+                    return True
+                continue
             if pattern.endswith("*") and path.startswith(pattern[:-1]) or fnmatch.fnmatchcase(path, pattern):
                 if cap in caps:
                     return True
@@ -96,6 +104,10 @@ class FakeOpenBao:
             return (200, wrap["response"]) if wrap else (400, {"errors": ["wrapping token is not valid"]})
         cap = {"GET": "read", "LIST": "list", "DELETE": "delete"}.get(method, "update")
         if method == "POST" and path.startswith("sys/mounts/") and path[11:] + "/" not in self.mounts:
+            cap = "create"
+        transit = re.fullmatch(r"ns8-transit/(keys|encrypt|decrypt)/([^/]+)(/.*)?", path)
+        if transit and method == "POST" and not transit.group(3) and transit.group(2) not in self.transit_keys:
+            # Transit upserts a missing key on keys/ and encrypt/: a create
             cap = "create"
         if not self.allowed(token, path, cap):
             return 403, {"errors": ["permission denied"]}
@@ -155,6 +167,28 @@ class FakeOpenBao:
                 return 200, {"wrap_info": {"token": wrap, "ttl": 120, "creation_path": path,
                                            "wrapped_accessor": accessor}}
             return 200, response
+        if transit and "ns8-transit/" in self.mounts:
+            kind, name, rest = transit.groups()
+            key = self.transit_keys.get(name)
+            if rest:
+                return 204, None
+            if kind == "keys" and method == "GET":
+                return (200, {"data": dict(key, name=name)}) if key else (404, {"errors": []})
+            if kind == "keys" and method == "DELETE":
+                return 400, {"errors": ["deletion is not allowed for this key"]}
+            if method == "POST" and (kind == "keys" or not key):
+                self.transit_keys.setdefault(name, {"type": body.get("type", "aes256-gcm96"),
+                                                    "exportable": bool(body.get("exportable")),
+                                                    "deletion_allowed": False})
+                if kind == "keys":
+                    return 204, None
+            if kind == "encrypt":
+                return 200, {"data": {"ciphertext": f"vault:v1:{name}:" + body["plaintext"]}}
+            if kind == "decrypt":
+                prefix = f"vault:v1:{name}:"
+                if not body["ciphertext"].startswith(prefix):
+                    return 400, {"errors": ["cipher: message authentication failed"]}
+                return 200, {"data": {"plaintext": body["ciphertext"][len(prefix):]}}
         if path.startswith("ns8-kv/"):
             rest = path[len("ns8-kv/"):]
             kind, _, key = rest.partition("/")
@@ -267,12 +301,15 @@ class ClientProvisioningTest(unittest.TestCase):
         self.assertEqual(self.fake.tokens[token]["policies"], ["ns8-provisioner"])
         self.assertEqual(self.fake.mounts["ns8-kv/"]["options"]["version"], "2")
         role = self.fake.roles["ns8-client"]
-        self.assertEqual(sorted(role["allowed_policies"]), ["ns8-client-db", "ns8-client-group", "ns8-client-kv"])
+        self.assertEqual(sorted(role["allowed_policies"]),
+                         ["ns8-client-db", "ns8-client-group", "ns8-client-kv", "ns8-client-transit"])
+        self.assertEqual(self.fake.mounts["ns8-transit/"]["type"], "transit")
         self.assertTrue(role["orphan"])
         # The provisioner cannot escalate: no policy, role or auth writes
         for path in ("sys/policies/acl/ns8-client-kv", "sys/policies/acl/evil",
                      "auth/token/roles/ns8-client", "sys/auth/approle", "auth/token/create-orphan",
-                     "sys/mounts/secret", "secret/data/robot"):
+                     "sys/mounts/secret", "secret/data/robot", "sys/mounts/ns8-transit",
+                     "ns8-transit/keys/pg1/config", "ns8-transit/keys/pg1/trim", "ns8-transit/encrypt/pg1"):
             self.assertEqual(self.call("POST", path, token, {"policy": "", "type": "kv"})[0], 403, path)
         self.assertIn(TOKEN_ACCESSOR, self.fake.policies["ns8-client-kv"])
 
@@ -466,6 +503,102 @@ class ClientProvisioningTest(unittest.TestCase):
         clients.maintenance()
         self.assertNotIn(provisioner, self.fake.tokens)
 
+    def test_transit_engine_is_approved_separately(self):
+        self.setup_provisioner()
+        self.assert_client_error("client_not_approved", clients.provision, "pg1", False, True)
+        entry = clients.list_clients()["clients"][0]
+        self.assertTrue(entry["transit_engine_requested"])
+        self.assertEqual(entry["transit_key_requested"], "pg1")
+        clients.set_access("pg1", True)
+        output = clients.provision("pg1", transit_engine=True)
+        self.assertFalse(output["transit_engine"])
+        self.assertIsNone(output["transit"])
+        self.assertEqual(self.fake.transit_keys, {})
+        status = clients.client_status("pg1")
+        self.assertTrue(status["transit_engine_requested"])
+        self.assertEqual(status["transit_key_requested"], "pg1")
+        clients.set_access("pg1", True, transit_engine=True)
+        output = clients.provision("pg1", transit_engine=True)
+        self.assertEqual((output["transit_mount"], output["transit_key"]), ("ns8-transit", "pg1"))
+        self.assertEqual(self.fake.transit_keys["pg1"],
+                         {"type": "aes256-gcm96", "exportable": False, "deletion_allowed": False})
+        main = self.unwrap(output)
+        transit = self.unwrap(output["transit"])
+        self.assertEqual(self.fake.tokens[transit]["alias"], "pg1")
+        self.assertEqual(self.fake.tokens[transit]["policies"], ["ns8-client-transit"])
+        self.assertNotIn(transit, json.dumps(output))
+        # The operations of the SeaweedFS KMS provider, on its own key only
+        code, enc = self.call("POST", "ns8-transit/encrypt/pg1", transit, {"plaintext": "a2V5"})
+        self.assertEqual(code, 200)
+        self.assertEqual(self.call("POST", "ns8-transit/decrypt/pg1", transit,
+                                   {"ciphertext": enc["data"]["ciphertext"]})[0], 200)
+        self.assertEqual(self.call("GET", "ns8-transit/keys/pg1", transit)[0], 200)
+        self.assertEqual(self.call("GET", "ns8-transit/keys/health-check-dummy-key", transit)[0], 404)
+        for method, path in (("POST", "ns8-transit/encrypt/kumo1"), ("POST", "ns8-transit/decrypt/kumo1"),
+                             ("POST", "ns8-transit/encrypt/new1"), ("POST", "ns8-transit/keys/new1"),
+                             ("POST", "ns8-transit/keys/pg1/config"), ("POST", "ns8-transit/keys/pg1/rotate"),
+                             ("POST", "ns8-transit/keys/pg1/trim"), ("GET", "ns8-transit/export/encryption-key/pg1"),
+                             ("GET", "ns8-transit/backup/pg1"), ("DELETE", "ns8-transit/keys/pg1"),
+                             ("POST", "ns8-kv/data/modules/pg1/x")):
+            self.assertEqual(self.call(method, path, transit, {"plaintext": "a2V5"})[0], 403, path)
+        # The module token has no transit access
+        self.assertEqual(self.call("POST", "ns8-transit/encrypt/pg1", main, {"plaintext": "a2V5"})[0], 403)
+        # The provisioner cannot destroy key material either
+        provisioner = clients.read_provisioner_token()
+        for method, path in (("POST", "ns8-transit/keys/pg1/config"), ("POST", "ns8-transit/keys/pg1/trim"),
+                             ("DELETE", "ns8-transit/keys/pg1"), ("POST", "ns8-transit/decrypt/pg1")):
+            self.assertEqual(self.call(method, path, provisioner, {"ciphertext": "x"})[0], 403, path)
+        # Narrowing revokes the transit token only; the key is kept
+        clients.set_access("pg1", True, transit_engine=False)
+        self.assertNotIn(transit, self.fake.tokens)
+        self.assertIn(main, self.fake.tokens)
+        clients.set_access("pg1", False, delete_data=True)
+        self.assertIn("pg1", self.fake.transit_keys)
+
+    def test_transit_key_of_another_module(self):
+        """A restored module (new ID) gets the key of the original one only
+        when the administrator approves that key."""
+        self.setup_provisioner()
+        clients.set_access("kumo1", True, transit_engine=True)
+        out1 = clients.provision("kumo1", transit_engine=True)
+        t1 = self.unwrap(out1["transit"])
+        code, enc = self.call("POST", "ns8-transit/encrypt/kumo1", t1, {"plaintext": "a2V5"})
+        self.assertEqual(code, 200)
+        self.assert_client_error("invalid_transit_key", clients.request_access, "kumo2",
+                                 transit_engine=True, transit_key="kumomta-cluster")
+        status = clients.request_access("kumo2", transit_engine=True, transit_key="kumo1")
+        self.assertEqual((status["status"], status["transit_key_requested"]), ("pending", "kumo1"))
+        # provision-client keeps the key asked for by the request
+        self.assert_client_error("client_not_approved", clients.provision, "kumo2", False, True)
+        self.assertEqual(clients.client_status("kumo2")["transit_key_requested"], "kumo1")
+        # Approved with its own key: the old data stays out of reach
+        clients.set_access("kumo2", True, transit_engine=True)
+        out2 = clients.provision("kumo2", transit_engine=True)
+        self.assertEqual(out2["transit_key"], "kumo2")
+        t2 = self.unwrap(out2["transit"])
+        self.assertEqual(self.call("POST", "ns8-transit/decrypt/kumo1", t2,
+                                   {"ciphertext": enc["data"]["ciphertext"]})[0], 403)
+        # Approved with the key of kumo1: the old token is revoked, the new one decrypts
+        clients.set_access("kumo2", True, transit_engine=True, transit_key="kumo1")
+        self.assertNotIn(t2, self.fake.tokens)
+        out2 = clients.provision("kumo2", transit_engine=True)
+        self.assertEqual(out2["transit_key"], "kumo1")
+        t2 = self.unwrap(out2["transit"])
+        self.assertEqual(self.call("POST", "ns8-transit/decrypt/kumo1", t2,
+                                   {"ciphertext": enc["data"]["ciphertext"]})[0], 200)
+        self.assertEqual(self.call("GET", "ns8-kv/data/modules/kumo1/x", t2)[0], 403)
+        self.assertIn(t1, self.fake.tokens)
+
+    def test_transit_needs_an_updated_provisioner(self):
+        self.setup_provisioner()
+        # A provisioner policy written by a release without the transit engine
+        self.fake.policies["ns8-provisioner"] = self.fake.policies["ns8-provisioner"].split(
+            "# Transit keys")[0]
+        clients.set_access("pg1", True, transit_engine=True)
+        tokens = set(self.fake.tokens)
+        self.assert_client_error("transit_engine_unavailable", clients.provision, "pg1", False, True)
+        self.assertEqual(set(self.fake.tokens), tokens)
+
     def test_token_limit_per_client(self):
         self.setup_provisioner()
         clients.set_access("pg1", True)
@@ -542,6 +675,19 @@ class ClientProvisioningTest(unittest.TestCase):
         code, out = self.run_action("list-clients", "20read", {}, "admin")
         self.validate("list-clients", "output", out)
         self.validate("set-client-access", "input", {"module_id": "kumo1", "allowed": False, "delete_data": True})
+        code, out = self.run_action("request-client-access", "20request", {"transit_engine": True}, "module/pg1")
+        self.assertEqual((code, out["transit_key_requested"]), (0, "pg1"))
+        self.validate("request-client-access", "output", out)
+        code, out = self.run_action("set-client-access", "20set",
+                                    {"module_id": "pg1", "allowed": True, "transit_engine": True}, "admin")
+        self.assertEqual((code, out["transit_key"]), (0, "pg1"))
+        self.validate("set-client-access", "output", out)
+        code, out = self.run_action("provision-client", "20provision", {"transit_engine": True}, "module/pg1")
+        self.assertEqual((code, out["transit"]["key"]), (0, "pg1"))
+        self.validate("provision-client", "output", out)
+        with self.assertRaises(Exception):
+            self.validate("set-client-access", "input",
+                          {"module_id": "pg1", "allowed": True, "transit_engine": True, "transit_key": "a-group"})
         with self.assertRaises(Exception):
             self.validate("set-client-access", "input", {"module_id": "kumo1", "allowed": True, "groups": ["kumo1"]})
 

@@ -128,13 +128,35 @@
                     />
                   </cv-data-table-cell>
                   <cv-data-table-cell>
-                    <span v-if="row.database_engine">{{
-                      $t("clients.granted")
-                    }}</span>
-                    <span v-else-if="row.database_engine_requested">{{
-                      $t("clients.requested")
-                    }}</span>
-                    <span v-else class="muted">-</span>
+                    <div v-if="row.database_engine">
+                      {{ $t("clients.column_database_engine_db") }}:
+                      {{ $t("clients.granted") }}
+                    </div>
+                    <div v-else-if="row.database_engine_requested">
+                      {{ $t("clients.column_database_engine_db") }}:
+                      {{ $t("clients.requested") }}
+                    </div>
+                    <div v-if="row.transit_engine">
+                      {{ $t("clients.transit", { key: row.transit_key }) }}
+                    </div>
+                    <div v-if="row.transit_engine_requested" class="muted">
+                      {{
+                        $t("clients.transit", {
+                          key: row.transit_key_requested,
+                        })
+                      }}
+                      ({{ $t("clients.requested") }})
+                    </div>
+                    <span
+                      v-if="
+                        !row.database_engine &&
+                        !row.database_engine_requested &&
+                        !row.transit_engine &&
+                        !row.transit_engine_requested
+                      "
+                      class="muted"
+                      >-</span
+                    >
                   </cv-data-table-cell>
                   <cv-data-table-cell>
                     <span>{{ row.groups.join(", ") || "-" }}</span>
@@ -265,6 +287,34 @@
             :label="$t('clients.database_engine', { mount: dbMount })"
             class="mg-bottom"
           />
+          <NsCheckbox
+            value="transitEngine"
+            v-model="approve.transitEngine"
+            :label="$t('clients.transit_engine', { key: transitKeyPath })"
+            class="mg-bottom"
+          />
+          <NsTextInput
+            v-if="approve.transitEngine"
+            v-model.trim="approve.transitKey"
+            :label="$t('clients.transit_key')"
+            :helper-text="$t('clients.transit_key_helper')"
+            :invalid-message="error.transit_key"
+            :placeholder="approve.moduleId"
+            class="mg-bottom"
+            ref="transit_key"
+          />
+          <NsInlineNotification
+            v-if="transitKeyOther"
+            kind="warning"
+            :title="$t('clients.transit_key_other_title')"
+            :description="
+              $t('clients.transit_key_other_description', {
+                module: approve.moduleId,
+                key: approve.transitKey,
+              })
+            "
+            :showCloseButton="false"
+          />
           <NsTextInput
             v-model.trim="approve.groups"
             :label="$t('clients.groups')"
@@ -344,6 +394,7 @@ import {
 } from "@nethserver/ns8-ui-lib";
 
 const GROUP_RE = /^[a-z][a-z0-9-]{0,62}[a-z]$/;
+const MODULE_RE = /^[a-z][a-z0-9-]{0,62}[0-9]$/;
 
 export default {
   name: "Clients",
@@ -372,6 +423,8 @@ export default {
         fixed: false,
         moduleId: "",
         databaseEngine: false,
+        transitEngine: false,
+        transitKey: "",
         groups: "",
         requested: "",
       },
@@ -389,6 +442,7 @@ export default {
         setClientAccess: "",
         module_id: "",
         groups: "",
+        transit_key: "",
       },
     };
   },
@@ -415,6 +469,19 @@ export default {
     },
     dbMount() {
       return "ns8-db-" + (this.approve.moduleId || "<module>");
+    },
+    transitKeyPath() {
+      const key =
+        this.approve.transitKey || this.approve.moduleId || "<module>";
+      return "ns8-transit/keys/" + key;
+    },
+    transitKeyOther() {
+      return (
+        this.approve.transitEngine &&
+        !!this.approve.transitKey &&
+        !!this.approve.moduleId &&
+        this.approve.transitKey !== this.approve.moduleId
+      );
     },
     provisionerCommand() {
       return `runagent -m ${this.instanceName} openbao-client-provisioner create`;
@@ -482,6 +549,12 @@ export default {
       this.approve.databaseEngine = row
         ? row.database_engine || row.database_engine_requested
         : false;
+      this.approve.transitEngine = row
+        ? row.transit_engine || row.transit_engine_requested
+        : false;
+      this.approve.transitKey = row
+        ? row.transit_key_requested || row.transit_key || ""
+        : "";
       const groups = row
         ? [...new Set([...row.groups, ...row.groups_requested])]
         : [];
@@ -489,6 +562,13 @@ export default {
       const requested = [];
       if (row && row.database_engine_requested) {
         requested.push(this.$t("clients.requested_database"));
+      }
+      if (row && row.transit_engine_requested) {
+        requested.push(
+          this.$t("clients.requested_transit", {
+            key: row.transit_key_requested || row.module_id,
+          })
+        );
       }
       if (row && row.groups_requested.length) {
         requested.push(
@@ -521,11 +601,24 @@ export default {
         this.focusElement("groups");
         return;
       }
+      if (
+        this.approve.transitEngine &&
+        this.approve.transitKey &&
+        !MODULE_RE.test(this.approve.transitKey)
+      ) {
+        this.error.transit_key = this.$t("clients.invalid_transit_key", {
+          group: this.approve.transitKey,
+        });
+        this.focusElement("transit_key");
+        return;
+      }
       this.setClientAccess({
         module_id: this.approve.moduleId,
         allowed: true,
         database_engine: this.approve.databaseEngine,
         groups: this.groupList,
+        transit_engine: this.approve.transitEngine,
+        transit_key: this.approve.transitEngine ? this.approve.transitKey : "",
       });
     },
     submitRevoke() {

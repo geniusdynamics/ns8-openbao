@@ -17,6 +17,11 @@
             ]
         },
         {
+            "module_id": "seaweedfs1",
+            "allowed": true,
+            "transit_engine": true
+        },
+        {
             "module_id": "kumomta1",
             "allowed": false,
             "delete_data": false
@@ -54,6 +59,16 @@
         "delete_data": {
             "type": "boolean",
             "description": "On revoke: also delete the module KV prefix and its database secrets engine"
+        },
+        "transit_engine": {
+            "type": "boolean",
+            "description": "Approve a key of the shared transit engine ns8-transit/ (encrypt, decrypt and read that key only)"
+        },
+        "transit_key": {
+            "type": "string",
+            "maxLength": 64,
+            "pattern": "^([a-z][a-z0-9-]{0,62}[0-9])?$",
+            "description": "Name of the transit key: default the module ID. Another module ID gives this module the key of that module, e.g. after a restore"
         }
     },
     "additionalProperties": false
