@@ -22,7 +22,10 @@ model. In short:
   when the feature is enabled. They are templated on the entity alias of
   the token, which is the client module ID: every client reaches only
   ns8-kv/data/modules/<module id>/* and, when approved separately, the
-  database secrets engine mounted at ns8-db-<module id>/;
+  database secrets engine mounted at ns8-db-<module id>/, and, when
+  approved for the transit engine, a separate token limited to encrypt,
+  decrypt and read one key of the shared ns8-transit/ mount (a KMS for
+  server-side encryption, e.g. SeaweedFS SSE-KMS);
 - the module creates tokens with the narrow "ns8-provisioner" token. It
   can create tokens of the ns8-client role only (no policy, auth method
   or role writes), so even if it leaks it never grants more than client
@@ -56,11 +59,20 @@ PROVISIONER_TOKEN_PERIOD = "168h"   # renewed daily by openbao-maintenance
 KV_POLICY_NAME = "ns8-client-kv"
 DB_POLICY_NAME = "ns8-client-db"
 GROUP_POLICY_NAME = "ns8-client-group"
+TRANSIT_POLICY_NAME = "ns8-client-transit"
 TOKEN_ROLE = "ns8-client"
 KV_MOUNT = "ns8-kv"
 KV_PREFIX = "modules"
 GROUP_PREFIX = "groups"
 DB_MOUNT_PREFIX = "ns8-db-"
+# Transit engine shared by approved clients: one key per client, named after
+# the client module ID by default. Keys are never exportable and never
+# deleted by the module: deleting a key destroys the data encrypted with it.
+TRANSIT_MOUNT = "ns8-transit"
+TRANSIT_KEY_TYPE = "aes256-gcm96"
+# SeaweedFS checks a KMS provider by reading this key, expecting 404: it can
+# never exist (not a module ID), and reading it reveals nothing
+TRANSIT_HEALTH_KEY = "health-check-dummy-key"
 
 # Client tokens: periodic (renew at least once a day), capped at 30 days,
 # then the client provisions a new one through NS8, which checks the
@@ -191,6 +203,31 @@ path "{DB_MOUNT_PREFIX}{name}/*" {{
 """
 
 
+def transit_policy(accessor):
+    """Templated policy of transit tokens: the operations a KMS client such
+    as SeaweedFS calls on one key, named after the token's entity alias.
+    No create capability: encrypt cannot create a missing key; no keys/
+    sub-paths (config, rotate, trim, export, backup) and no delete."""
+    name = _alias(accessor)
+    return f"""# NethServer 8 client modules approved for the transit engine: encrypt
+# and decrypt data keys with one transit key, named after the entity alias
+# of the token (the client module ID, or the key the administrator chose).
+path "{TRANSIT_MOUNT}/encrypt/{name}" {{
+  capabilities = ["update"]
+}}
+path "{TRANSIT_MOUNT}/decrypt/{name}" {{
+  capabilities = ["update"]
+}}
+path "{TRANSIT_MOUNT}/keys/{name}" {{
+  capabilities = ["read"]
+}}
+# Health check of the SeaweedFS KMS provider: a key that cannot exist
+path "{TRANSIT_MOUNT}/keys/{TRANSIT_HEALTH_KEY}" {{
+  capabilities = ["read"]
+}}
+"""
+
+
 PROVISIONER_POLICY = f"""# Token of the NethServer 8 module for client provisioning, on the node
 # only. It creates tokens of the {TOKEN_ROLE} token role, whose allowed
 # policies are fixed: it cannot write policies, roles or auth methods.
@@ -212,12 +249,18 @@ path "{KV_MOUNT}/metadata/{KV_PREFIX}/*" {{
 path "sys/mounts/{DB_MOUNT_PREFIX}*" {{
   capabilities = ["create", "read", "update", "delete", "sudo"]
 }}
+# Transit keys of approved clients: create and read a key. "+" is one path
+# segment: no access to keys/<name>/config, rotate, trim, export or backup,
+# and no delete
+path "{TRANSIT_MOUNT}/keys/+" {{
+  capabilities = ["create", "read", "update"]
+}}
 """
 
 
 def token_role_data():
     return {
-        "allowed_policies": [KV_POLICY_NAME, DB_POLICY_NAME, GROUP_POLICY_NAME],
+        "allowed_policies": [KV_POLICY_NAME, DB_POLICY_NAME, GROUP_POLICY_NAME, TRANSIT_POLICY_NAME],
         "orphan": True,
         "renewable": True,
         "token_period": TOKEN_PERIOD,
@@ -300,9 +343,19 @@ def setup_provisioner(admin_token):
     elif kv.get("type") not in ("kv", "kv-v2") or str((kv.get("options") or {}).get("version", "2")) != "2":
         raise RuntimeError(f"the {KV_MOUNT}/ mount exists and is not a KV version 2 store")
 
+    transit = _mount_info(TRANSIT_MOUNT, admin_token)
+    if transit is None:
+        call(f"sys/mounts/{TRANSIT_MOUNT}", "POST", {
+            "type": "transit",
+            "description": "NethServer 8 client modules (one key per approved client)",
+        })
+    elif transit.get("type") != "transit":
+        raise RuntimeError(f"the {TRANSIT_MOUNT}/ mount exists and is not a transit engine")
+
     call(f"sys/policies/acl/{KV_POLICY_NAME}", "POST", {"policy": kv_policy(accessor)})
     call(f"sys/policies/acl/{DB_POLICY_NAME}", "POST", {"policy": db_policy(accessor)})
     call(f"sys/policies/acl/{GROUP_POLICY_NAME}", "POST", {"policy": group_policy(accessor)})
+    call(f"sys/policies/acl/{TRANSIT_POLICY_NAME}", "POST", {"policy": transit_policy(accessor)})
     call(f"sys/policies/acl/{PROVISIONER_POLICY_NAME}", "POST", {"policy": PROVISIONER_POLICY})
     call(f"auth/token/roles/{TOKEN_ROLE}", "POST", token_role_data())
     response = call("auth/token/create-orphan", "POST", {
@@ -498,6 +551,44 @@ def _ensure_db_mount(token, module_id):
     return True
 
 
+def _ensure_transit_key(token, key):
+    """Create the transit key of a client if missing: not exportable, no
+    plaintext backup, deletion not allowed (the transit default). Return
+    True if it was created by this call. An existing key is used as is."""
+    try:
+        openbao.api_request(f"{TRANSIT_MOUNT}/keys/{key}", token=token, timeout=10)
+        return False
+    except urllib.error.HTTPError as ex:
+        if ex.code == 403:
+            # The provisioner policy predates the transit engine
+            raise ClientError("transit_engine_unavailable", "transit_engine", TRANSIT_MOUNT) from None
+        if ex.code != 404:
+            raise
+    try:
+        openbao.api_request(f"{TRANSIT_MOUNT}/keys/{key}", method="POST", token=token, timeout=30, data={
+            "type": TRANSIT_KEY_TYPE,
+            "exportable": False,
+            "allow_plaintext_backup": False,
+        })
+    except urllib.error.HTTPError as ex:
+        if ex.code in (403, 404):
+            # No ns8-transit/ mount: "openbao-client-provisioner create" was
+            # not run again after the module update
+            raise ClientError("transit_engine_unavailable", "transit_engine", TRANSIT_MOUNT) from None
+        raise
+    log(f"Transit key {TRANSIT_MOUNT}/{key} created")
+    return True
+
+
+def _scope(record):
+    """Token scope of a record: "" (module token), a group, or transit:<key>"""
+    if record.get("group"):
+        return record["group"]
+    if record.get("transit"):
+        return "transit:" + record["transit"]
+    return ""
+
+
 def _queue_cleanup(state, module_id, delete_data=False):
     """Move the token records of a client to the cleanup queue."""
     entry = state["cleanup"].setdefault(module_id, {"accessors": [], "delete_data": False})
@@ -611,7 +702,7 @@ def read_audit(limit=50):
     return list(reversed(records))
 
 
-def _record_pending(state, module_id, module_uuid, database_engine, groups=()):
+def _record_pending(state, module_id, module_uuid, database_engine, groups=(), transit_key=""):
     if not module_uuid:
         return False
     pending = state["pending"]
@@ -625,6 +716,8 @@ def _record_pending(state, module_id, module_uuid, database_engine, groups=()):
         # Requested by the client: shown to the administrator, who decides.
         # Never granted by the request itself.
         "groups": list(groups),
+        "transit_engine": bool(transit_key),
+        "transit_key": transit_key,
         "requested_at": int(time.time()),
     }
     return previous.get("module_uuid") != module_uuid
@@ -653,13 +746,27 @@ def _wrapped_token(token, policies, alias, meta):
     return wrap
 
 
-def request_access(module_id, database_engine=False, groups=()):
+def clean_transit_key(module_id, transit_engine, transit_key, field="transit_key"):
+    """The transit key name of a request or an approval: "" without the
+    transit engine, the module ID by default. A key name has the module ID
+    format, so it never collides with a group alias."""
+    if not transit_engine:
+        return ""
+    key = transit_key or module_id
+    if not valid_module_id(key):
+        raise ClientError("invalid_transit_key", field, key)
+    return key
+
+
+def request_access(module_id, database_engine=False, groups=(), transit_engine=False, transit_key=""):
     """Record a pending access request of a module (or a change request of
-    an approved one). Return the client status."""
+    an approved one). transit_key asks for an existing key, e.g. the key of
+    the module a backup was taken from. Return the client status."""
     env = openbao.read_environment()
     if not enabled(env):
         raise ClientError("client_provisioning_disabled", "client_provisioning", False)
     groups = clean_groups(groups)
+    transit_key = clean_transit_key(module_id, transit_engine, transit_key)
     with locked_state() as state:
         module_uuid = registered_uuid(module_id)
         if not module_uuid:
@@ -668,21 +775,27 @@ def request_access(module_id, database_engine=False, groups=()):
         if grant:
             wanted_db = database_engine and not grant.get("database_engine")
             wanted_groups = sorted(set(groups) - set(grant.get("groups", [])))
+            wanted_transit = bool(transit_key) and transit_key != (
+                grant.get("transit_key", "") if grant.get("transit_engine") else "")
             if wanted_db:
                 grant["database_engine_requested"] = True
             if wanted_groups:
                 grant["groups_requested"] = sorted(set(grant.get("groups_requested", [])) | set(wanted_groups))
-            if wanted_db or wanted_groups:
+            if wanted_transit:
+                grant["transit_engine_requested"] = True
+                grant["transit_key_requested"] = transit_key
+            if wanted_db or wanted_groups or wanted_transit:
                 audit("change_requested", module_id, module_uuid=module_uuid,
-                      database_engine=bool(wanted_db), groups=wanted_groups)
-        elif _record_pending(state, module_id, module_uuid, database_engine, groups):
+                      database_engine=bool(wanted_db), groups=wanted_groups,
+                      transit_key=transit_key if wanted_transit else "")
+        elif _record_pending(state, module_id, module_uuid, database_engine, groups, transit_key):
             audit("access_requested", module_id, module_uuid=module_uuid,
-                  database_engine=bool(database_engine), groups=groups)
+                  database_engine=bool(database_engine), groups=groups, transit_key=transit_key)
         save_state(state)
     return client_status(module_id)
 
 
-def provision(module_id, database_engine=False):
+def provision(module_id, database_engine=False, transit_engine=False):
     """Issue wrapped client tokens to an approved module. Return the
     output of the provision-client action."""
     env = openbao.read_environment()
@@ -696,14 +809,19 @@ def provision(module_id, database_engine=False):
         module_uuid = registered_uuid(module_id)
         grant = _effective_grant(state, module_id, module_uuid)
         if not grant:
-            if _record_pending(state, module_id, module_uuid, database_engine):
+            transit_key = module_id if transit_engine else ""
+            if _record_pending(state, module_id, module_uuid, database_engine, (), transit_key):
                 audit("access_requested", module_id, module_uuid=module_uuid,
-                      database_engine=bool(database_engine), groups=[])
+                      database_engine=bool(database_engine), groups=[], transit_key=transit_key)
             save_state(state)
             log(f"Client module {module_id} is not approved: request recorded")
             raise ClientError("client_not_approved", "module_id", module_id)
         if database_engine and not grant.get("database_engine") and not grant.get("database_engine_requested"):
             grant["database_engine_requested"] = True
+            save_state(state)
+        if transit_engine and not grant.get("transit_engine") and not grant.get("transit_engine_requested"):
+            grant["transit_engine_requested"] = True
+            grant["transit_key_requested"] = module_id
             save_state(state)
         require_ready()
         if provisioner_status() == "invalid":
@@ -713,20 +831,32 @@ def provision(module_id, database_engine=False):
 
         with_db = bool(grant.get("database_engine"))
         groups = [g for g in grant.get("groups", []) if valid_group_id(g)]
+        transit_key = grant.get("transit_key") or module_id if grant.get("transit_engine") else ""
+        if transit_key and not valid_module_id(transit_key):
+            transit_key = ""
         policies = [KV_POLICY_NAME] + ([DB_POLICY_NAME] if with_db else [])
         meta = {"ns8_module_id": module_id, "ns8_module_uuid": module_uuid}
         created_mount = False
         issued = []   # (group or "", wrap_info)
+        transit_wrap = None
         try:
             if with_db:
                 created_mount = _ensure_db_mount(token, module_id)
+            if transit_key:
+                # Never removed on failure: a key may already protect data
+                _ensure_transit_key(token, transit_key)
             issued.append(("", _wrapped_token(token, policies, module_id, meta)))
             for group_id in groups:
                 issued.append((group_id, _wrapped_token(
                     token, [GROUP_POLICY_NAME], group_id, dict(meta, ns8_group=group_id))))
-        except (urllib.error.URLError, OSError, ValueError) as ex:
+            if transit_key:
+                # A token of its own, whose entity alias is the key name: the
+                # templated transit policy reaches that key only
+                transit_wrap = _wrapped_token(token, [TRANSIT_POLICY_NAME], transit_key,
+                                              dict(meta, ns8_transit_key=transit_key))
+        except (urllib.error.URLError, OSError, ValueError, ClientError) as ex:
             # Nothing partial: revoke what this call issued, remove the new mount
-            for _, wrap in issued:
+            for _, wrap in issued + ([("", transit_wrap)] if transit_wrap else []):
                 if wrap.get("wrapped_accessor"):
                     _revoke_accessor(token, wrap["wrapped_accessor"])
             if created_mount:
@@ -734,10 +864,12 @@ def provision(module_id, database_engine=False):
                     _disable_db_mount(token, module_id)
                 except (urllib.error.URLError, OSError, ValueError):
                     log(f"Cannot remove the new mount {db_mount(module_id)}", "<4>")
+            save_state(state)
+            if isinstance(ex, ClientError):
+                raise
             # Never log a response body: it may hold a token
             code = getattr(ex, "code", type(ex).__name__)
             log(f"Cannot create a token for client module {module_id}: {code}", "<3>")
-            save_state(state)
             raise ClientError("openbao_request_failed", "module_id", module_id) from None
 
         now = int(time.time())
@@ -751,10 +883,20 @@ def provision(module_id, database_engine=False):
                 "issued_at": now,
                 "expires_at": now + TOKEN_EXPLICIT_MAX_TTL,
             })
+        if transit_wrap:
+            records.append({
+                "accessor": transit_wrap.get("wrapped_accessor", ""),
+                "module_uuid": module_uuid,
+                "database_engine": False,
+                "group": "",
+                "transit": transit_key,
+                "issued_at": now,
+                "expires_at": now + TOKEN_EXPLICIT_MAX_TTL,
+            })
         # A client normally holds one or two tokens per scope (while it
         # switches): revoke the oldest beyond the limit
-        for scope in {r.get("group", "") for r in records}:
-            scoped = [r for r in records if r.get("group", "") == scope]
+        for scope in {_scope(r) for r in records}:
+            scoped = [r for r in records if _scope(r) == scope]
             for old in scoped[:-MAX_TOKENS_PER_CLIENT]:
                 records.remove(old)
                 if old.get("accessor") and not _revoke_accessor(token, old["accessor"]):
@@ -764,7 +906,7 @@ def provision(module_id, database_engine=False):
         save_state(state)
 
     audit("token_issued", module_id, module_uuid=module_uuid, database_engine=with_db,
-          groups=groups, address_type=address_kind)
+          groups=groups, transit_key=transit_key, address_type=address_kind)
     main_wrap = issued[0][1]
     return {
         "module_id": module_id,
@@ -790,14 +932,27 @@ def provision(module_id, database_engine=False):
             "wrap_ttl": int(wrap.get("ttl") or WRAP_TTL),
             "token_policies": ["default", GROUP_POLICY_NAME],
         } for group_id, wrap in issued[1:]],
+        "transit_engine": bool(transit_wrap),
+        "transit_mount": TRANSIT_MOUNT if transit_wrap else "",
+        "transit_key": transit_key if transit_wrap else "",
+        "transit": {
+            "key": transit_key,
+            "wrapped_token": transit_wrap["token"],
+            "wrap_ttl": int(transit_wrap.get("ttl") or WRAP_TTL),
+            "token_policies": ["default", TRANSIT_POLICY_NAME],
+        } if transit_wrap else None,
     }
 
 
-def set_access(module_id, allowed, database_engine=False, delete_data=False, groups=()):
-    """Approve or revoke a client module. Return the action output."""
+def set_access(module_id, allowed, database_engine=False, delete_data=False, groups=(),
+               transit_engine=False, transit_key=""):
+    """Approve or revoke a client module. Return the action output. A
+    transit key is never deleted here, not even with delete_data: it may
+    protect data stored elsewhere (see docs/client-provisioning.md)."""
     if not valid_module_id(module_id) or module_id == os.environ.get("MODULE_ID"):
         raise ClientError("invalid_module_id", "module_id", module_id)
     groups = clean_groups(groups) if allowed else []
+    transit_key = clean_transit_key(module_id, transit_engine and allowed, transit_key)
     env = openbao.read_environment()
     token = read_provisioner_token()
     with locked_state() as state:
@@ -814,7 +969,8 @@ def set_access(module_id, allowed, database_engine=False, delete_data=False, gro
             # are revoked first: an approval never revives them.
             stale = [r for r in records if r.get("module_uuid") != module_uuid
                      or (r.get("database_engine") and not database_engine)
-                     or (r.get("group") and r["group"] not in groups)]
+                     or (r.get("group") and r["group"] not in groups)
+                     or (r.get("transit") and r["transit"] != transit_key)]
             keep = [r for r in records if r not in stale]
             if stale:
                 state["tokens"][module_id] = stale
@@ -831,6 +987,10 @@ def set_access(module_id, allowed, database_engine=False, delete_data=False, gro
                 "database_engine_requested": False,
                 "groups": groups,
                 "groups_requested": [],
+                "transit_engine": bool(transit_key),
+                "transit_key": transit_key,
+                "transit_engine_requested": False,
+                "transit_key_requested": "",
                 "approved_at": int(previous.get("approved_at") or 0) if same else 0,
             }
             if not state["grants"][module_id]["approved_at"]:
@@ -838,9 +998,10 @@ def set_access(module_id, allowed, database_engine=False, delete_data=False, gro
             state["pending"].pop(module_id, None)
             save_state(state)
             audit("approved", module_id, module_uuid=module_uuid,
-                  database_engine=bool(database_engine), groups=groups)
+                  database_engine=bool(database_engine), groups=groups, transit_key=transit_key)
             return {"module_id": module_id, "allowed": True, "database_engine": bool(database_engine),
-                    "groups": groups, "cleanup": "none"}
+                    "groups": groups, "transit_engine": bool(transit_key), "transit_key": transit_key,
+                    "cleanup": "none"}
 
         # Revoke: the approval is removed first, then the tokens (and the
         # data, if chosen) are deleted in OpenBao. If OpenBao is sealed the
@@ -852,7 +1013,7 @@ def set_access(module_id, allowed, database_engine=False, delete_data=False, gro
         save_state(state)
     audit("revoked", module_id, delete_data=bool(delete_data), cleanup="pending" if pending else "done")
     return {"module_id": module_id, "allowed": False, "database_engine": False, "groups": [],
-            "cleanup": "pending" if pending else "done"}
+            "transit_engine": False, "transit_key": "", "cleanup": "pending" if pending else "done"}
 
 
 def module_removed(module_id):
@@ -951,6 +1112,13 @@ def _client_entry(state, module_id, current, now):
         "groups": list((grant or {}).get("groups", [])),
         "groups_requested": list((grant or {}).get("groups_requested", []) if grant
                                  else (pending or {}).get("groups", [])),
+        "transit_engine": bool(grant and grant.get("transit_engine")),
+        "transit_key": (grant or {}).get("transit_key", "") if grant and grant.get("transit_engine") else "",
+        "transit_engine_requested": bool(
+            (grant and grant.get("transit_engine_requested"))
+            or (status == "pending" and pending.get("transit_engine"))),
+        "transit_key_requested": ((grant or {}).get("transit_key_requested", "") if grant
+                                  else (pending or {}).get("transit_key", "")),
         "approved_at": int((grant or {}).get("approved_at") or 0),
         "requested_at": int((pending or {}).get("requested_at") or 0),
         "tokens": len([r for r in records if r.get("expires_at", 0) > now]),
@@ -982,6 +1150,7 @@ def list_clients():
         "provisioner": _provisioner_state(env),
         "ha_role": openbao.ha_role(env),
         "kv_mount": KV_MOUNT,
+        "transit_mount": TRANSIT_MOUNT,
         "token_role": TOKEN_ROLE,
         "clients": clients,
         "groups": [{"group_id": g, "kv_prefix": group_prefix(g),
@@ -1013,6 +1182,11 @@ def client_status(module_id):
         "database_engine_requested": bool(entry and entry["database_engine_requested"]),
         "groups": entry["groups"] if entry else [],
         "groups_requested": entry["groups_requested"] if entry else [],
+        "transit_engine": bool(entry and entry["transit_engine"]),
+        "transit_engine_requested": bool(entry and entry["transit_engine_requested"]),
+        "transit_key": entry["transit_key"] if entry else "",
+        "transit_key_requested": entry["transit_key_requested"] if entry else "",
+        "transit_mount": TRANSIT_MOUNT,
         "address": address,
         "address_type": address_kind,
         "kv_mount": KV_MOUNT,

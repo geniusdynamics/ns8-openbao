@@ -19,7 +19,12 @@
             "address": "http://10.5.4.1:20003",
             "address_type": "vpn",
             "kv_mount": "ns8-kv",
-            "kv_prefix": "modules/kumomta1"
+            "kv_prefix": "modules/kumomta1",
+            "transit_engine": false,
+            "transit_engine_requested": false,
+            "transit_key": "",
+            "transit_key_requested": "",
+            "transit_mount": "ns8-transit"
         }
     ],
     "type": "object",
@@ -33,6 +38,11 @@
         "database_engine_requested",
         "groups",
         "groups_requested",
+        "transit_engine",
+        "transit_engine_requested",
+        "transit_key",
+        "transit_key_requested",
+        "transit_mount",
         "address",
         "address_type",
         "kv_mount",
@@ -79,6 +89,22 @@
             "items": {
                 "type": "string"
             }
+        },
+        "transit_engine": {
+            "type": "boolean"
+        },
+        "transit_engine_requested": {
+            "type": "boolean"
+        },
+        "transit_key": {
+            "type": "string",
+            "description": "Approved transit key of ns8-transit/"
+        },
+        "transit_key_requested": {
+            "type": "string"
+        },
+        "transit_mount": {
+            "type": "string"
         },
         "address": {
             "type": "string"

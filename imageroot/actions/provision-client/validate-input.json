@@ -7,6 +7,9 @@
         {},
         {
             "database_engine": true
+        },
+        {
+            "transit_engine": true
         }
     ],
     "type": "object",
@@ -15,6 +18,10 @@
         "database_engine": {
             "type": "boolean",
             "description": "Ask for the database secrets engine mounted at ns8-db-<module id>/. Granted only if the administrator approved it; otherwise recorded as a request"
+        },
+        "transit_engine": {
+            "type": "boolean",
+            "description": "Ask for the transit engine key. Granted only if the administrator approved it; otherwise recorded as a request"
         }
     },
     "additionalProperties": false

@@ -24,7 +24,45 @@
             "kv_prefix": "modules/postgresql19c1",
             "database_engine": false,
             "database_mount": "",
-            "groups": []
+            "groups": [],
+            "transit_engine": false,
+            "transit_mount": "",
+            "transit_key": "",
+            "transit": null
+        },
+        {
+            "module_id": "seaweedfs1",
+            "openbao_module_id": "openbao1",
+            "address": "http://10.5.4.1:20003",
+            "address_type": "vpn",
+            "wrapped_token": "s.WRAPPINGTOKEN",
+            "wrap_ttl": 120,
+            "wrap_creation_path": "auth/token/create/ns8-client",
+            "token_role": "ns8-client",
+            "token_policies": [
+                "default",
+                "ns8-client-kv"
+            ],
+            "token_period": 86400,
+            "token_explicit_max_ttl": 2592000,
+            "kv_mount": "ns8-kv",
+            "kv_version": 2,
+            "kv_prefix": "modules/seaweedfs1",
+            "database_engine": false,
+            "database_mount": "",
+            "groups": [],
+            "transit_engine": true,
+            "transit_mount": "ns8-transit",
+            "transit_key": "seaweedfs1",
+            "transit": {
+                "key": "seaweedfs1",
+                "wrapped_token": "s.WRAPPINGTOKEN2",
+                "wrap_ttl": 120,
+                "token_policies": [
+                    "default",
+                    "ns8-client-transit"
+                ]
+            }
         }
     ],
     "type": "object",
@@ -133,6 +171,46 @@
                         "items": {
                             "type": "string"
                         }
+                    }
+                }
+            }
+        },
+        "transit_engine": {
+            "type": "boolean"
+        },
+        "transit_mount": {
+            "type": "string"
+        },
+        "transit_key": {
+            "type": "string"
+        },
+        "transit": {
+            "type": [
+                "object",
+                "null"
+            ],
+            "description": "Transit token: entity alias = key name, policy ns8-client-transit. null without the transit engine",
+            "required": [
+                "key",
+                "wrapped_token",
+                "wrap_ttl",
+                "token_policies"
+            ],
+            "properties": {
+                "key": {
+                    "type": "string"
+                },
+                "wrapped_token": {
+                    "type": "string",
+                    "description": "Response-wrapping token of the transit token: single use, unwrap at once"
+                },
+                "wrap_ttl": {
+                    "type": "integer"
+                },
+                "token_policies": {
+                    "type": "array",
+                    "items": {
+                        "type": "string"
                     }
                 }
             }

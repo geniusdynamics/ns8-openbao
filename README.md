@@ -87,6 +87,9 @@ page; the module then calls `provision-client` and receives a
 **response-wrapped**, single-use token that it unwraps at once. The token
 reaches only `ns8-kv/modules/<module id>/`, plus the shared groups and the
 database secrets engine (`ns8-db-<module id>/`) the administrator grants.
+An approved **transit key** (`ns8-transit/keys/<module id>`, encrypt and
+decrypt only, never exported or deleted by the module) serves as KMS, for
+example for SeaweedFS S3 server-side encryption.
 
 ```bash
 api-cli run module/openbao1/configure-module --data '{"host": "vault.example.org", "client_provisioning": true}'

@@ -13,6 +13,9 @@
 #   runagent -m CLIENT python3 /tmp/openbao-client-probe.py OPENBAO kv-write modules/CLIENT/x [group]
 #   runagent -m CLIENT python3 /tmp/openbao-client-probe.py OPENBAO kv-read  modules/CLIENT/x [group]
 #   runagent -m CLIENT python3 /tmp/openbao-client-probe.py OPENBAO lookup-self
+#   runagent -m CLIENT python3 /tmp/openbao-client-probe.py OPENBAO transit-roundtrip KEY
+#   runagent -m CLIENT python3 /tmp/openbao-client-probe.py OPENBAO transit METHOD PATH
+#   runagent -m CLIENT python3 /tmp/openbao-client-probe.py OPENBAO transit-key KEY
 #
 # "action" calls any action of OPENBAO as this module (AGENT_TASK_USER
 # module/CLIENT) and prints {exit_code, output}. "provision" follows the
@@ -85,8 +88,14 @@ if command == "provision":
         gauth, _ = unwrap(out["address"], group["wrapped_token"], out["wrap_creation_path"])
         save_secret(f"openbao-client-{group['group_id']}.token", gauth["client_token"])
         groups[group["group_id"]] = group["kv_prefix"]
+    transit = {}
+    if out.get("transit"):
+        tauth, _ = unwrap(out["address"], out["transit"]["wrapped_token"], out["wrap_creation_path"])
+        save_secret("openbao-client-transit.token", tauth["client_token"])
+        transit = {"key": out["transit"]["key"], "policies": sorted(tauth["policies"])}
     with open(STATE, "w") as sfile:
-        json.dump({"address": out["address"], "kv_mount": out["kv_mount"]}, sfile)
+        json.dump({"address": out["address"], "kv_mount": out["kv_mount"],
+                   "transit_mount": out.get("transit_mount", "")}, sfile)
     print(json.dumps({
         "exit_code": 0,
         "address": out["address"],
@@ -96,16 +105,39 @@ if command == "provision":
         "second_unwrap_status": again,
         "groups": groups,
         "database_mount": out["database_mount"],
+        "transit_key": out.get("transit_key", ""),
+        "transit": transit,
     }))
     sys.exit(0)
 
 with open(STATE) as sfile:
     saved = json.load(sfile)
 args = sys.argv[3:]
-group = args[1] if len(args) > 1 else ""
+group = args[1] if len(args) > 1 and command.startswith("kv-") else ""
+if command.startswith("transit"):
+    group = "transit"
 with open(f"openbao-client-{group}.token" if group else "openbao-client.token") as tfile:
     token = tfile.read().strip()
-if command == "kv-write":
+if command == "transit-roundtrip":
+    # What the SeaweedFS KMS provider does: encrypt a data key, decrypt it
+    mount = saved["transit_mount"]
+    status, body = call(saved["address"], f"{mount}/encrypt/{args[0]}", "POST", token, {"plaintext": "cm9ib3Q="})
+    decrypted = 0
+    if status == 200:
+        decrypted, plain = call(saved["address"], f"{mount}/decrypt/{args[0]}", "POST", token,
+                                {"ciphertext": body["data"]["ciphertext"]})
+        assert decrypted != 200 or plain["data"]["plaintext"] == "cm9ib3Q="
+    print(json.dumps({"status": status, "decrypt_status": decrypted}))
+    sys.exit(0)
+if command == "transit-key":
+    status, body = call(saved["address"], f"{saved['transit_mount']}/keys/{args[0]}", "GET", token)
+    data = body.get("data") or {}
+    print(json.dumps({"status": status, "exportable": data.get("exportable"),
+                      "deletion_allowed": data.get("deletion_allowed"), "type": data.get("type")}))
+    sys.exit(0)
+if command == "transit":
+    status, _ = call(saved["address"], args[1], args[0], token, {} if args[0] != "GET" else None)
+elif command == "kv-write":
     status, _ = call(saved["address"], f"{saved['kv_mount']}/data/{args[0]}", "POST", token, {"data": {"robot": "1"}})
 elif command == "kv-read":
     status, _ = call(saved["address"], f"{saved['kv_mount']}/data/{args[0]}", "GET", token)

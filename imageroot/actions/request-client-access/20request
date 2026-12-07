@@ -19,7 +19,9 @@ data = json.load(sys.stdin)
 try:
     module_id = clients.caller_module()
     output = clients.request_access(module_id, bool(data.get("database_engine", False)),
-                                    data.get("groups", []))
+                                    data.get("groups", []),
+                                    transit_engine=bool(data.get("transit_engine", False)),
+                                    transit_key=data.get("transit_key", ""))
 except clients.ClientError as ex:
     clients.report(ex)
 json.dump(output, fp=sys.stdout)

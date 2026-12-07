@@ -15,7 +15,8 @@
             "modules": [
                 "postgresql19c1"
             ],
-            "audit": []
+            "audit": [],
+            "transit_mount": "ns8-transit"
         }
     ],
     "type": "object",
@@ -47,6 +48,9 @@
         "kv_mount": {
             "type": "string"
         },
+        "transit_mount": {
+            "type": "string"
+        },
         "token_role": {
             "type": "string"
         },
@@ -63,6 +67,10 @@
                     "database_engine_requested",
                     "groups",
                     "groups_requested",
+                    "transit_engine",
+                    "transit_engine_requested",
+                    "transit_key",
+                    "transit_key_requested",
                     "approved_at",
                     "requested_at",
                     "tokens",
@@ -105,6 +113,19 @@
                         "items": {
                             "type": "string"
                         }
+                    },
+                    "transit_engine": {
+                        "type": "boolean"
+                    },
+                    "transit_engine_requested": {
+                        "type": "boolean"
+                    },
+                    "transit_key": {
+                        "type": "string"
+                    },
+                    "transit_key_requested": {
+                        "type": "string",
+                        "description": "May name another module's key (restore, clone): check before approving"
                     },
                     "approved_at": {
                         "type": "integer"
