@@ -4,7 +4,8 @@ Documentation    Client provisioning: off by default; enabled with the toggle an
 ...              instance of this image, granted the secretsclient role) requests
 ...              access, is approved, unwraps its token and is confined to its own
 ...              key/value prefix and the group granted by the administrator;
-...              revocation and disabling revoke the tokens.
+...              a transit key approved separately is usable for encrypt and
+...              decrypt only; revocation and disabling revoke the tokens.
 Library    SSHLibrary
 Library    Collections
 Resource    openbao.resource
@@ -137,6 +138,50 @@ Check if an approved client gets a wrapped token confined to its prefix
     Should Be Equal As Integers    ${write.status}    403
     &{renew} =    As Client    renew-self
     Should Be Equal As Integers    ${renew.status}    200
+
+Check if the transit engine is approved separately
+    &{result} =    As Client    action    request-client-access    {"transit_engine": true}
+    Should Be Equal As Integers    ${result.exit_code}    0
+    Should Be Equal    ${result.output}[transit_engine]    ${False}
+    Should Be Equal    ${result.output}[transit_key_requested]    ${client}
+    &{grant} =    Run Action    set-client-access    {"module_id": "${client}", "allowed": true, "groups": ["${GROUP}"], "transit_engine": true}
+    Should Be Equal    ${grant.transit_key}    ${client}
+    &{result} =    As Client    provision    {"transit_engine": true}
+    Should Be Equal As Integers    ${result.exit_code}    0    ${result}
+    Should Be Equal    ${result.transit_key}    ${client}
+    Should Contain    ${result.transit}[policies]    ns8-client-transit
+    Should Not Contain    ${result.policies}    ns8-client-transit
+
+Check if the transit token reaches its own key only
+    &{result} =    As Client    transit-roundtrip    ${client}
+    Should Be Equal As Integers    ${result.status}    200
+    Should Be Equal As Integers    ${result.decrypt_status}    200
+    &{key} =    As Client    transit-key    ${client}
+    Should Be Equal As Integers    ${key.status}    200
+    Should Be Equal    ${key.exportable}    ${False}
+    Should Be Equal    ${key.deletion_allowed}    ${False}
+    &{key} =    As Client    transit-key    health-check-dummy-key
+    Should Be Equal As Integers    ${key.status}    404
+    &{result} =    As Client    transit-roundtrip    ${module_id}9
+    Should Be Equal As Integers    ${result.status}    403
+    FOR    ${method}    ${path}    IN
+    ...    POST    ns8-transit/keys/${client}/config
+    ...    POST    ns8-transit/keys/${client}/rotate
+    ...    DELETE    ns8-transit/keys/${client}
+    ...    GET    ns8-transit/export/encryption-key/${client}
+    ...    POST    ns8-transit/keys/${module_id}9
+    ...    GET    ns8-kv/data/modules/${client}/robot
+        &{result} =    As Client    transit    ${method}    ${path}
+        Should Be Equal As Integers    ${result.status}    403    ${method} ${path}
+    END
+
+Check if narrowing removes the transit token and keeps the key
+    Run Action    set-client-access    {"module_id": "${client}", "allowed": true, "groups": ["${GROUP}"]}
+    &{result} =    As Client    transit    GET    auth/token/lookup-self
+    Should Be Equal As Integers    ${result.status}    403
+    Client Status Should Be    modules/${client}/robot    200
+    ${output} =    Execute Command    curl -s -o /dev/null -w '\%{http_code}' -H 'Host: ${HOST}' -H 'X-Vault-Token: ${root_token}' http://127.0.0.1/v1/ns8-transit/keys/${client}
+    Should Be Equal    ${output}    200
 
 Check if the task output holds no usable credential
     &{clients} =    Run Action    list-clients

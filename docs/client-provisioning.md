@@ -12,6 +12,7 @@ administrator pastes a token in the module settings.
 - [Enabling and disabling](#enabling-and-disabling)
 - [Approving client modules](#approving-client-modules)
 - [Client contract](#client-contract)
+- [Transit engine (KMS)](#transit-engine-kms)
 - [Security model](#security-model)
 - [Limits and follow-ups](#limits-and-follow-ups)
 
@@ -37,9 +38,12 @@ administrator pastes a token in the module settings.
 | Client policy, templated | `ns8-client-kv`: `ns8-kv/{data,metadata,delete,undelete,destroy,subkeys}/modules/<alias>/*` | same |
 | Group policy, templated | `ns8-client-group`: the same paths under `groups/<alias>/` | same |
 | Database policy, templated | `ns8-client-db`: `ns8-db-<alias>/*` | same |
-| Token role | `ns8-client`: allowed policies are only the three above, orphan, periodic 24 h, explicit max TTL 30 days | same |
+| Transit engine mount | `ns8-transit/` | same |
+| Transit policy, templated | `ns8-client-transit`: `ns8-transit/{encrypt,decrypt}/<alias>` (update), `ns8-transit/keys/<alias>` (read) | same |
+| Token role | `ns8-client`: allowed policies are only the four above, orphan, periodic 24 h, explicit max TTL 30 days | same |
 | Provisioner policy and token | `ns8-provisioner`, token in `state/openbao-provisioner.token` (0600) | same |
 | Database secrets engine of a client | `ns8-db-<module id>/` | the provisioner, when approved |
+| Transit key of a client | `ns8-transit/keys/<module id>` (`aes256-gcm96`, not exportable, deletion not allowed) | the provisioner, when approved |
 
 `<alias>` is the name of the token's entity alias. The module sets it to
 the client module ID (or the group ID for group tokens) when it creates
@@ -59,7 +63,8 @@ the token, so one static policy confines every client to its own prefix.
    command writes the objects of the table above and creates the
    provisioner token last: a failure leaves no usable credential. Run it
    again to rotate the provisioner token or to update the policies after a
-   module update.
+   module update. **Releases that add the transit engine need it**: until
+   then a transit approval fails with `transit_engine_unavailable`.
 
    ```bash
    runagent -m openbao1 openbao-client-provisioner status   # valid / missing / invalid / unknown
@@ -86,6 +91,12 @@ Open the **Client modules** page:
   - **Database secrets engine**: the module may manage
     `ns8-db-<module id>/` (connections, roles, credentials). The mount is
     enabled by OpenBao's module, never by the client;
+  - **Transit key**: the module may encrypt and decrypt with one key of
+    `ns8-transit/`, by default named after the module ID. The module gets a
+    separate token for it. Set another key name only to give a restored or
+    cloned module the key of its original installation (see
+    [Transit engine](#transit-engine-kms)): the request shows the key the
+    module asks for;
   - **Shared groups**: members of a group share `ns8-kv/groups/<group>/`,
     for example the peers of a KumoMTA cluster (DKIM keys) or the members
     of a PostgreSQL cluster (replication secrets). A group ID has lowercase
@@ -96,7 +107,8 @@ Open the **Client modules** page:
   tokens that hold the removed scope at once;
 - **Revoke** removes the approval and revokes the module tokens at once.
   *Also delete the module data* deletes `ns8-kv/modules/<module id>/` and
-  the `ns8-db-<module id>/` engine. Group data is kept;
+  the `ns8-db-<module id>/` engine. Group data and **transit keys are
+  kept**: a transit key is never deleted by the module;
 - a module **reinstalled** with the same ID shows as *Reinstalled: approve
   again*: the old approval does not apply to the new installation, and
   approving it revokes the tokens of the old one first;
@@ -110,6 +122,7 @@ Command line equivalents:
 api-cli run module/openbao1/list-clients
 api-cli run module/openbao1/set-client-access --data '{"module_id": "postgresql19c1", "allowed": true, "database_engine": true}'
 api-cli run module/openbao1/set-client-access --data '{"module_id": "kumomta1", "allowed": true, "groups": ["kumomta-cluster"]}'
+api-cli run module/openbao1/set-client-access --data '{"module_id": "seaweedfs1", "allowed": true, "transit_engine": true}'
 api-cli run module/openbao1/set-client-access --data '{"module_id": "kumomta1", "allowed": false, "delete_data": false}'
 ```
 
@@ -164,6 +177,11 @@ Readers can run it too: it returns no secret.
   "database_engine_requested": false,
   "groups": [],
   "groups_requested": ["kumomta-cluster"],
+  "transit_engine": false,
+  "transit_engine_requested": false,
+  "transit_key": "",
+  "transit_key_requested": "",
+  "transit_mount": "ns8-transit",
   "address": "http://10.5.4.1:20003",
   "address_type": "vpn",
   "kv_mount": "ns8-kv",
@@ -184,20 +202,23 @@ for `none`, *Waiting for approval* for `pending`, *Approved* for
 Input (all optional):
 
 ```json
-{"database_engine": true, "groups": ["kumomta-cluster"]}
+{"database_engine": true, "groups": ["kumomta-cluster"], "transit_engine": true, "transit_key": "seaweedfs1"}
 ```
 
 Records a pending request shown to the OpenBao administrator, or, for an
-approved module, a request for more. It grants nothing. Output: the same
-object as `get-client-status`. Errors: `client_provisioning_disabled`,
-`invalid_group_id`, `too_many_groups`, `module_not_found`.
+approved module, a request for more. It grants nothing. `transit_key`
+(default: the module ID) names the transit key the module asks for.
+Output: the same object as `get-client-status`. Errors:
+`client_provisioning_disabled`, `invalid_group_id`, `too_many_groups`,
+`invalid_transit_key`, `module_not_found`.
 
 ### `provision-client`
 
-Input: `{}` or `{"database_engine": true}`. An unapproved module gets the
-error `client_not_approved` and its request is recorded as pending (so
-calling it directly is also a way to ask). A database engine asked for
-but not approved is recorded as requested; the token is issued without it.
+Input: `{}`, `{"database_engine": true}` or `{"transit_engine": true}`.
+An unapproved module gets the error `client_not_approved` and its request
+is recorded as pending (so calling it directly is also a way to ask). A
+database or transit engine asked for but not approved is recorded as
+requested; the tokens are issued without it.
 
 Output:
 
@@ -227,7 +248,16 @@ Output:
       "wrap_ttl": 120,
       "token_policies": ["default", "ns8-client-group"]
     }
-  ]
+  ],
+  "transit_engine": true,
+  "transit_mount": "ns8-transit",
+  "transit_key": "postgresql19c1",
+  "transit": {
+    "key": "postgresql19c1",
+    "wrapped_token": "s.<wrapping token>",
+    "wrap_ttl": 120,
+    "token_policies": ["default", "ns8-client-transit"]
+  }
 }
 ```
 
@@ -236,7 +266,9 @@ Output:
   VPN) when `vpn_api` is enabled, otherwise `https://<host name>` through
   Traefik (`address_type` `public`). Enable `vpn_api` for clients on other
   nodes that should not use the public name.
-- One wrapped token for the module prefix, plus one per approved group.
+- One wrapped token for the module prefix, plus one per approved group,
+  plus one for the transit key (`transit`, `null` without the transit
+  engine).
 
 Errors (validation failures, `[{"field", "parameter", "value", "error"}]`):
 
@@ -248,6 +280,7 @@ Errors (validation failures, `[{"field", "parameter", "value", "error"}]`):
 | `client_not_approved` | no approval for this installation; request recorded | show "waiting for approval", retry later |
 | `openbao_unavailable` (value `sealed`, `down`, `uninitialized`) | OpenBao cannot answer; nothing changed | retry later |
 | `openbao_request_failed` | OpenBao refused the request; whatever this call created was undone | retry later, report |
+| `transit_engine_unavailable` | no `ns8-transit/` mount or an old provisioner policy | ask the administrator to run `openbao-client-provisioner create` again |
 | `no_address` | neither the cluster network API nor a public route | ask the administrator |
 | `cluster_unavailable` | the cluster Redis cannot be read | retry later |
 
@@ -277,7 +310,8 @@ directory**, never in `agent.set_env()` (Redis) or in an action output.
    re-approve the module, and provision again.
 
 3. **Store** `auth.client_token` in a 0600 file (for example
-   `state/secrets/openbao.token`). Do the same for each group token.
+   `state/secrets/openbao.token`). Do the same for each group token and
+   for the transit token.
 
 4. **Use** it with `X-Vault-Token` on the KV v2 API:
 
@@ -347,6 +381,62 @@ Back up the token file with the consumer's `state-include.conf` only if
 losing it matters: a restored token may have expired; provisioning again
 is always possible while the module is approved.
 
+## Transit engine (KMS)
+
+The transit engine gives a module a key it can use but never read: it
+sends a data key to `ns8-transit/encrypt/<key>` and gets it back from
+`ns8-transit/decrypt/<key>`. ns8-seaweedfs uses it as the KMS of S3
+server-side encryption (SSE-KMS): SeaweedFS 4.56 generates a random data
+key per object, encrypts it with `encrypt/<key>`, stores the ciphertext
+with the object and calls `decrypt/<key>` to read it; at startup and on
+reload it reads `keys/health-check-dummy-key` to test the connection (a
+404 means healthy), and `keys/<key>` to validate a key. The policy grants
+exactly these paths.
+
+- The key is created by the provisioner at the first `provision-client`
+  after the approval: type `aes256-gcm96`, not exportable, no plaintext
+  backup, deletion not allowed. An existing key with that name is used as
+  is.
+- The transit token is a separate token whose entity alias is the key
+  name, with the `ns8-client-transit` policy only. The module token and
+  the transit token never share a policy.
+- Key names have the module ID format (end with a digit), so they never
+  collide with a group alias. The administrator may approve the key of
+  another module ID: a module restored or cloned from a backup gets a new
+  module ID but its encrypted data still names the key of the original
+  installation, so it asks for that key (`transit_key`) and shows it in the
+  request. Approve it only for that purpose: both modules can then decrypt
+  with the key.
+- Revoking or narrowing the approval revokes the transit token at once. The
+  key itself is **never deleted automatically**, not with *Also delete the
+  module data* and not on `module-removed`: every object encrypted with it
+  would become unreadable.
+
+### Deleting a transit key (operator procedure)
+
+Only when no data encrypted with the key is needed any more, including in
+backups of the client module:
+
+```bash
+export BAO_ADDR=https://vault.example.org BAO_TOKEN=<administrator token>
+bao write ns8-transit/keys/seaweedfs1/config deletion_allowed=true
+bao delete ns8-transit/keys/seaweedfs1
+```
+
+To stop a module from using a key without destroying it, revoke the
+approval or narrow it (no transit engine). To limit old key versions after
+a rotation (`bao write -f ns8-transit/keys/<key>/rotate`), raise
+`min_decryption_version` only once no object uses the old versions.
+
+### Backups
+
+Data encrypted with a transit key can be decrypted only by OpenBao.
+**Restoring the client module's data needs the OpenBao data as well**:
+keep the backups of this module (Raft snapshots and module backup) as long
+as the encrypted data and its backups exist. A restored OpenBao has the
+same keys; the client module asks for access again with its new module
+ID, and the administrator approves the original key.
+
 ## Security model
 
 **Identity from the platform.** The caller is `AGENT_TASK_USER`
@@ -380,7 +470,13 @@ methods or create privileged tokens.
 **Least privilege per client.** One templated policy confines each
 client token to `ns8-kv/*/modules/<module id>/*`. The database engine
 policy reaches only `ns8-db-<module id>/*`, granted separately, and only
-inside a mount the module enabled. Group tokens reach only their group
+inside a mount the module enabled. The transit policy reaches only
+encrypt, decrypt and the key metadata of one key, in a separate token: no
+key creation (a client cannot create a key by encrypting with a new name),
+no export, backup, configuration, rotation, trim or delete. The
+provisioner creates and reads keys (`ns8-transit/keys/+`, one path
+segment), so it cannot change a key configuration, trim or delete one, or
+encrypt and decrypt. Group tokens reach only their group
 prefix, and group membership is granted by the administrator only. Tokens
 are orphans with the `default` policy (lookup, renew, revoke self).
 
@@ -423,6 +519,8 @@ revocation (and data deletion) is queued and retried by
 
 - Group data is never deleted by the module: delete
   `ns8-kv/metadata/groups/<group>/...` with an administrator token.
+- Transit keys are never deleted by the module: see
+  [Deleting a transit key](#deleting-a-transit-key-operator-procedure).
 - Entity aliases and entities created for client and group tokens are
   kept by OpenBao after a revocation; they carry no permission.
 - Revoking a token also revokes the leases it created, such as dynamic

@@ -15,8 +15,9 @@
 #   runagent -m openbao1 openbao-client-provisioner revoke
 #
 # Enable client provisioning in the settings first. "create" writes the
-# ns8-kv mount, the templated client policies and the ns8-client token
-# role, then the provisioner token. The administrator token is read from
+# ns8-kv and ns8-transit mounts, the templated client policies and the
+# ns8-client token role, then the provisioner token. Run it again after a
+# module update that adds policies (for example the transit engine). The administrator token is read from
 # BAO_TOKEN or prompted on the terminal, and is never stored. "revoke"
 # also revokes every token issued to client modules.
 #
