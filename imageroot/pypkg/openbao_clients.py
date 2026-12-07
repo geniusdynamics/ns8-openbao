@@ -809,8 +809,16 @@ def provision(module_id, database_engine=False, transit_engine=False):
         module_uuid = registered_uuid(module_id)
         grant = _effective_grant(state, module_id, module_uuid)
         if not grant:
-            transit_key = module_id if transit_engine else ""
-            if _record_pending(state, module_id, module_uuid, database_engine, (), transit_key):
+            # Keep what an earlier request-client-access asked for (groups,
+            # a transit key of another installation)
+            previous = state["pending"].get(module_id) or {}
+            if previous.get("module_uuid") != module_uuid:
+                previous = {}
+            transit_key = (previous.get("transit_key") or module_id) if transit_engine \
+                else previous.get("transit_key", "")
+            if _record_pending(state, module_id, module_uuid,
+                               database_engine or bool(previous.get("database_engine")),
+                               previous.get("groups") or (), transit_key):
                 audit("access_requested", module_id, module_uuid=module_uuid,
                       database_engine=bool(database_engine), groups=[], transit_key=transit_key)
             save_state(state)

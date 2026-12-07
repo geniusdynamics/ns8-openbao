@@ -568,6 +568,9 @@ class ClientProvisioningTest(unittest.TestCase):
                                  transit_engine=True, transit_key="kumomta-cluster")
         status = clients.request_access("kumo2", transit_engine=True, transit_key="kumo1")
         self.assertEqual((status["status"], status["transit_key_requested"]), ("pending", "kumo1"))
+        # provision-client keeps the key asked for by the request
+        self.assert_client_error("client_not_approved", clients.provision, "kumo2", False, True)
+        self.assertEqual(clients.client_status("kumo2")["transit_key_requested"], "kumo1")
         # Approved with its own key: the old data stays out of reach
         clients.set_access("kumo2", True, transit_engine=True)
         out2 = clients.provision("kumo2", transit_engine=True)
