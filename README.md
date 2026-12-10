@@ -131,3 +131,14 @@ All the stored secrets are deleted, unless a backup exists.
   static templated policies; the provisioner token cannot write policies.
 
 More in [Security](docs/security.md).
+
+## Metrics
+
+`imageroot/bin/export-metrics` exports Prometheus metrics through the NS8 node
+exporter (run every 5 minutes, no HTTP port is opened): `openbao_module_info`,
+`openbao_module_configured`, `openbao_containers_running` and
+`openbao_containers_total`.
+
+Metrics are on by default. Disable them per instance with
+`redis-exec HSET module/<module_id>/metrics enabled 0`, re-enable with
+`enabled 1`; `METRICS_ENABLED=0` in the module environment also disables them.
