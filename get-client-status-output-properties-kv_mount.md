@@ -1,0 +1,15 @@
+# kv_mount Schema
+
+```txt
+http://schema.nethserver.org/openbao/get-client-status-output.json#/properties/kv_mount
+```
+
+
+
+| Abstract            | Extensible | Status         | Identifiable            | Custom Properties | Additional Properties | Access Restrictions | Defined In                                                                                      |
+| :------------------ | :--------- | :------------- | :---------------------- | :---------------- | :-------------------- | :------------------ | :---------------------------------------------------------------------------------------------- |
+| Can be instantiated | No         | Unknown status | Unknown identifiability | Forbidden         | Allowed               | none                | [get-client-status-output.json\*](openbao/get-client-status-output.json "open original schema") |
+
+## kv_mount Type
+
+`string`
